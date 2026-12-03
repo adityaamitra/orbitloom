@@ -19,5 +19,6 @@
       "Bash(sudo *)"
     ],
     "blockReadsOutsideWorkingDirectories": true
-  }
+  },
+  "attribution": {"commit": "", "pr": "", "sessionUrl": false}
 }
