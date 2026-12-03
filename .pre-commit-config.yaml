@@ -1,0 +1,28 @@
+# Install once per clone: uv run pre-commit install
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      # Uses the locally installed gitleaks binary (brew install gitleaks).
+      # CI runs a pinned, checksum-verified gitleaks separately.
+      - id: gitleaks-system
+        pass_filenames: false # upstream hook omits this for the system variant
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.6
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-json
+        exclude: ^apps/web/tsconfig\.json$ # JSONC (comments/trailing commas allowed)
+      - id: check-yaml
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: check-added-large-files
+      - id: check-merge-conflict

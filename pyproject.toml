@@ -1,0 +1,41 @@
+[project]
+name = "orbitloom"
+version = "0.0.0"
+description = "Orbitloom monorepo (uv workspace root; not a distributable package)"
+requires-python = ">=3.14"
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["packages/lifeguard", "apps/api"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "hypothesis>=6",
+    "ruff>=0.14",
+    "pre-commit>=4",
+    "httpx>=0.28",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["packages/lifeguard/tests", "apps/api/tests"]
+addopts = ["--import-mode=importlib", "-ra", "--strict-markers", "--strict-config"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py314"
+extend-exclude = ["apps/web"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "ASYNC", "TID"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["lifeguard", "orbitloom_api"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "parents"
