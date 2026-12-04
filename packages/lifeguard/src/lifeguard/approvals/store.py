@@ -1,0 +1,334 @@
+"""Protocol stages 3 (Challenge) and 6 (Claim), backed by SQLite.
+
+- issue_challenge: rechecks policy, then stores a random 32-byte challenge bound to
+  the fingerprint, user, device credential and expiry.
+- claim: in one BEGIN IMMEDIATE transaction, checks every binding and consumes the
+  approval with a conditional UPDATE, then creates the execution record. A UNIQUE
+  constraint on executions.approval_id backs up the exactly-once guarantee.
+
+Rejected claims never change state. Each call opens its own connection, so one
+store instance (or several, in separate threads) can be used concurrently.
+"""
+
+from __future__ import annotations
+
+import hmac
+import secrets
+import sqlite3
+from collections.abc import Callable, Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from pathlib import Path
+
+from lifeguard.approvals.binding import Binding
+from lifeguard.approvals.verification import VerifiedAssertion
+from lifeguard.policies import Decision, Policy
+
+__all__ = [
+    "DEFAULT_TTL",
+    "MAX_TTL",
+    "ApprovalStore",
+    "Challenge",
+    "ClaimRejected",
+    "ClaimRejection",
+    "Execution",
+    "ExecutionState",
+    "IssueRejected",
+    "IssueRejection",
+]
+
+DEFAULT_TTL = timedelta(minutes=5)
+MAX_TTL = timedelta(minutes=15)
+CHALLENGE_BYTES = 32
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS approvals (
+    id                TEXT PRIMARY KEY,
+    fingerprint       TEXT NOT NULL CHECK (length(fingerprint) = 64),
+    canonical_payload BLOB NOT NULL,
+    action_id         TEXT NOT NULL,
+    policy_version    TEXT NOT NULL,
+    user_id           TEXT NOT NULL,
+    device_id         TEXT NOT NULL,
+    challenge         BLOB NOT NULL UNIQUE CHECK (length(challenge) = 32),
+    created_at_ms     INTEGER NOT NULL,
+    expires_at_ms     INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
+    status            TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'denied')),
+    decided_at_ms     INTEGER,
+    CHECK ((status = 'pending') = (decided_at_ms IS NULL))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS executions (
+    id            TEXT PRIMARY KEY,
+    approval_id   TEXT NOT NULL UNIQUE REFERENCES approvals (id),
+    state         TEXT NOT NULL CHECK (
+        state IN ('authorized', 'running', 'succeeded', 'failed', 'outcome_unknown')
+    ),
+    created_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS emergency_stop (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    active        INTEGER NOT NULL CHECK (active IN (0, 1)),
+    changed_at_ms INTEGER NOT NULL
+) STRICT;
+
+INSERT OR IGNORE INTO emergency_stop (id, active, changed_at_ms) VALUES (1, 0, 0);
+"""
+
+
+class ClaimRejection(StrEnum):
+    NOT_FOUND = "not_found"
+    DENIED = "denied"
+    ALREADY_CONSUMED = "already_consumed"
+    EMERGENCY_STOP = "emergency_stop"
+    EXPIRED = "expired"
+    CHALLENGE_MISMATCH = "challenge_mismatch"
+    USER_NOT_VERIFIED = "user_not_verified"
+    USER_MISMATCH = "user_mismatch"
+    DEVICE_MISMATCH = "device_mismatch"
+    FINGERPRINT_MISMATCH = "fingerprint_mismatch"
+    POLICY_CHANGED = "policy_changed"
+    POLICY_DENIED = "policy_denied"
+
+
+class IssueRejection(StrEnum):
+    EMERGENCY_STOP = "emergency_stop"
+    POLICY_VERSION_MISMATCH = "policy_version_mismatch"
+    POLICY_DENIED = "policy_denied"
+
+
+class ClaimRejected(Exception):
+    def __init__(self, reason: ClaimRejection) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+class IssueRejected(Exception):
+    def __init__(self, reason: IssueRejection) -> None:
+        super().__init__(reason.value)
+        self.reason = reason
+
+
+class ExecutionState(StrEnum):
+    AUTHORIZED = "authorized"
+    RUNNING = "running"
+    SUCCEEDED = "succeeded"
+    FAILED = "failed"
+    OUTCOME_UNKNOWN = "outcome_unknown"
+
+
+@dataclass(frozen=True)
+class Challenge:
+    approval_id: str
+    challenge: bytes
+    expires_at: datetime
+
+
+@dataclass(frozen=True)
+class Execution:
+    id: str
+    approval_id: str
+    state: ExecutionState
+    canonical_payload: bytes  # what was approved; executors use this, not caller input
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _to_ms(moment: datetime) -> int:
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("clock must return timezone-aware datetimes")
+    delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
+    return delta // timedelta(milliseconds=1)
+
+
+class ApprovalStore:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        policy: Policy,
+        clock: Callable[[], datetime] = _utcnow,
+    ) -> None:
+        self._path = str(path)
+        self._policy = policy
+        self._clock = clock
+
+    # -- connection handling -------------------------------------------------
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10.0)) as conn:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("PRAGMA busy_timeout = 10000")
+            yield conn
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
+
+    def _now_ms(self) -> int:
+        return _to_ms(self._clock())
+
+    @staticmethod
+    def _stop_active(conn: sqlite3.Connection) -> bool:
+        row = conn.execute("SELECT active FROM emergency_stop WHERE id = 1").fetchone()
+        return row is None or row[0] != 0  # missing row fails closed
+
+    # -- public API ----------------------------------------------------------
+
+    def init(self) -> None:
+        with self._connect() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.executescript(SCHEMA)
+
+    def set_emergency_stop(self, active: bool) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "UPDATE emergency_stop SET active = ?, changed_at_ms = ? WHERE id = 1",
+                (1 if active else 0, self._now_ms()),
+            )
+
+    def emergency_stop_active(self) -> bool:
+        with self._connect() as conn:
+            return self._stop_active(conn)
+
+    def issue_challenge(
+        self,
+        binding: Binding,
+        *,
+        user_id: str,
+        device_id: str,
+        ttl: timedelta = DEFAULT_TTL,
+    ) -> Challenge:
+        if not (timedelta(0) < ttl <= MAX_TTL):
+            raise ValueError(f"ttl must be in (0, {MAX_TTL}]")
+        if not user_id or not device_id:
+            raise ValueError("user_id and device_id are required")
+        if binding.policy_version != self._policy.version:
+            raise IssueRejected(IssueRejection.POLICY_VERSION_MISMATCH)
+
+        approval_id = secrets.token_urlsafe(16)
+        challenge = secrets.token_bytes(CHALLENGE_BYTES)
+        now = self._clock()
+        now_ms = _to_ms(now)
+        expires_ms = now_ms + ttl // timedelta(milliseconds=1)
+
+        with self._transaction() as conn:
+            stop = self._stop_active(conn)
+            if stop:
+                raise IssueRejected(IssueRejection.EMERGENCY_STOP)
+            if self._policy.decide(binding.action_id, emergency_stop=stop) is Decision.DENY:
+                raise IssueRejected(IssueRejection.POLICY_DENIED)
+            conn.execute(
+                """
+                INSERT INTO approvals (id, fingerprint, canonical_payload, action_id,
+                    policy_version, user_id, device_id, challenge, created_at_ms,
+                    expires_at_ms, status)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                """,
+                (
+                    approval_id,
+                    binding.fingerprint(),
+                    binding.canonical_bytes(),
+                    binding.action_id,
+                    binding.policy_version,
+                    user_id,
+                    device_id,
+                    challenge,
+                    now_ms,
+                    expires_ms,
+                ),
+            )
+        return Challenge(approval_id=approval_id, challenge=challenge, expires_at=now + ttl)
+
+    def deny(self, approval_id: str) -> None:
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE approvals SET status = 'denied', decided_at_ms = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (self._now_ms(), approval_id),
+            )
+            if cur.rowcount != 1:
+                raise LookupError("no pending approval with that id")
+
+    def claim(
+        self,
+        approval_id: str,
+        *,
+        binding: Binding,
+        assertion: VerifiedAssertion,
+    ) -> Execution:
+        presented_fingerprint = binding.fingerprint()
+        now_ms = self._now_ms()
+
+        with self._transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT fingerprint, canonical_payload, action_id, policy_version, user_id,
+                       device_id, challenge, expires_at_ms, status
+                FROM approvals WHERE id = ?
+                """,
+                (approval_id,),
+            ).fetchone()
+            if row is None:
+                raise ClaimRejected(ClaimRejection.NOT_FOUND)
+            (fingerprint, payload, action_id, policy_version, user_id, device_id, challenge,
+             expires_at_ms, status) = row  # fmt: skip
+
+            if status == "denied":
+                raise ClaimRejected(ClaimRejection.DENIED)
+            if status != "pending":
+                raise ClaimRejected(ClaimRejection.ALREADY_CONSUMED)
+            stop = self._stop_active(conn)
+            if stop:
+                raise ClaimRejected(ClaimRejection.EMERGENCY_STOP)
+            if now_ms >= expires_at_ms:
+                raise ClaimRejected(ClaimRejection.EXPIRED)
+            if not hmac.compare_digest(assertion.challenge, challenge):
+                raise ClaimRejected(ClaimRejection.CHALLENGE_MISMATCH)
+            if assertion.user_verified is not True:
+                raise ClaimRejected(ClaimRejection.USER_NOT_VERIFIED)
+            if assertion.user_id != user_id:
+                raise ClaimRejected(ClaimRejection.USER_MISMATCH)
+            if assertion.credential_id != device_id:
+                raise ClaimRejected(ClaimRejection.DEVICE_MISMATCH)
+            if not hmac.compare_digest(presented_fingerprint, fingerprint):
+                raise ClaimRejected(ClaimRejection.FINGERPRINT_MISMATCH)
+            if policy_version != self._policy.version:
+                raise ClaimRejected(ClaimRejection.POLICY_CHANGED)
+            if self._policy.decide(action_id, emergency_stop=stop) is Decision.DENY:
+                raise ClaimRejected(ClaimRejection.POLICY_DENIED)
+
+            consumed = conn.execute(
+                "UPDATE approvals SET status = 'consumed', decided_at_ms = ? "
+                "WHERE id = ? AND status = 'pending'",
+                (now_ms, approval_id),
+            )
+            if consumed.rowcount != 1:
+                raise ClaimRejected(ClaimRejection.ALREADY_CONSUMED)
+
+            execution_id = secrets.token_urlsafe(16)
+            conn.execute(
+                "INSERT INTO executions (id, approval_id, state, created_at_ms) "
+                "VALUES (?, ?, ?, ?)",
+                (execution_id, approval_id, ExecutionState.AUTHORIZED.value, now_ms),
+            )
+
+        return Execution(
+            id=execution_id,
+            approval_id=approval_id,
+            state=ExecutionState.AUTHORIZED,
+            canonical_payload=payload,
+        )
