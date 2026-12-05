@@ -37,6 +37,7 @@ __all__ = [
     "Execution",
     "ExecutionState",
     "IssueRejected",
+    "ApprovalOwner",
     "ExecutionView",
     "IssueRejection",
     "PendingApproval",
@@ -156,6 +157,12 @@ class PendingApproval:
     device_id: str
     expires_at: datetime
     proposal_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalOwner:
+    user_id: str
+    proposal_id: str | None
 
 
 @dataclass(frozen=True)
@@ -303,6 +310,15 @@ class ApprovalStore:
             "WHERE proposal_id = ? AND status = 'pending'",
             (now_ms, proposal_id),
         )
+
+    def owner(self, approval_id: str) -> ApprovalOwner | None:
+        """Who an approval belongs to, whatever its state. Check this before revealing
+        anything about an approval to a caller."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT user_id, proposal_id FROM approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+        return None if row is None else ApprovalOwner(user_id=row[0], proposal_id=row[1])
 
     def execution(self, execution_id: str) -> ExecutionView | None:
         with self._connect() as conn:

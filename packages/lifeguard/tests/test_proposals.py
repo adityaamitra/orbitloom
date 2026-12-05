@@ -210,3 +210,12 @@ def test_cannot_challenge_another_users_proposal(proposals, approvals, binding):
     p = proposals.create(binding, user_id=USER, risk="high")
     with pytest.raises(IssueRejected, match=IssueRejection.PROPOSAL_MISMATCH.value):
         approvals.issue_challenge(binding, user_id="user-2", device_id=CRED, proposal_id=p.id)
+
+
+def test_owner_lookup_ignores_status(proposals, approvals, binding):
+    p = proposals.create(binding, user_id=USER, risk="high")
+    ch = issue(approvals, binding, p.id)
+    approvals.claim(ch.approval_id, binding=binding, assertion=assertion(ch.challenge))
+    owner = approvals.owner(ch.approval_id)
+    assert (owner.user_id, owner.proposal_id) == (USER, p.id)
+    assert approvals.owner("nope") is None

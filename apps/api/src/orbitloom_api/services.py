@@ -9,7 +9,11 @@ from datetime import datetime
 from fastapi import Request
 
 from lifeguard.approvals.credentials import CredentialStore
+from lifeguard.approvals.proposals import ProposalStore
+from lifeguard.approvals.store import ApprovalStore
 from lifeguard.approvals.webauthn import WebAuthnVerifier
+from lifeguard.policies import Policy
+from lifeguard.registry import Registry
 from orbitloom_api.errors import ApiError
 from orbitloom_api.ratelimit import RateLimiter
 from orbitloom_api.sessions import Session, SessionStore
@@ -25,6 +29,10 @@ class Services:
     credentials: CredentialStore
     verifier: WebAuthnVerifier
     sessions: SessionStore
+    registry: Registry
+    policy: Policy
+    proposals: ProposalStore
+    approvals: ApprovalStore
     enroll_limiter: RateLimiter
     login_limiter: RateLimiter
 

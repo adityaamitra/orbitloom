@@ -13,8 +13,13 @@ from fastapi import FastAPI
 
 import lifeguard
 from lifeguard.approvals.credentials import CredentialStore
+from lifeguard.approvals.proposals import ProposalStore
+from lifeguard.approvals.store import ApprovalStore
 from lifeguard.approvals.webauthn import WebAuthnVerifier
-from orbitloom_api import errors, routes_auth
+from lifeguard.policies import Policy
+from lifeguard.registry import Registry
+from orbitloom_api import errors, routes_approvals, routes_auth
+from orbitloom_api.actions import default_policy, default_registry
 from orbitloom_api.ratelimit import RateLimiter
 from orbitloom_api.security import SecurityMiddleware
 from orbitloom_api.services import Services
@@ -41,8 +46,12 @@ def create_app(
     settings: Settings | None = None,
     *,
     clock: Callable[[], datetime] = _utcnow,
+    registry: Registry | None = None,
+    policy: Policy | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
+    registry = registry or default_registry()
+    policy = policy or default_policy()
     app = FastAPI(
         title="Orbitloom API",
         docs_url=None,
@@ -55,12 +64,20 @@ def create_app(
     credentials.init()
     sessions = SessionStore(settings.db_path, clock=clock)
     sessions.init()
+    proposals = ProposalStore(settings.db_path, clock=clock)
+    proposals.init()
+    approvals = ApprovalStore(settings.db_path, policy=policy, clock=clock)
+    approvals.init()
     app.state.services = Services(
         settings=settings,
         clock=clock,
         credentials=credentials,
         verifier=WebAuthnVerifier(settings.relying_party, credentials),
         sessions=sessions,
+        registry=registry,
+        policy=policy,
+        proposals=proposals,
+        approvals=approvals,
         enroll_limiter=RateLimiter(
             limit=settings.enroll_rate[0], window=settings.enroll_rate[1], clock=clock
         ),
@@ -70,6 +87,7 @@ def create_app(
     )
     errors.install(app)
     app.include_router(routes_auth.router)
+    app.include_router(routes_approvals.router)
     app.add_middleware(
         SecurityMiddleware, origin=settings.origin, max_body_bytes=settings.max_body_bytes
     )
