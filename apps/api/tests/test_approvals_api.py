@@ -353,3 +353,29 @@ def test_stop_then_clear_then_approve(client, signed_in, b64):
     assert r.json() == {"active": False}
     pid = propose(client).json()["proposal_id"]
     assert approve(client, signed_in, challenge(client, pid).json(), b64).status_code == 201
+
+
+def test_other_user_cannot_deny_an_approval(client, new_client, signed_in, enrol, b64):
+    start = challenge(client, propose(client).json()["proposal_id"]).json()
+    other = new_client()
+    sign_in(other, enrol("guest"), b64)
+    r = other.post(f"/approvals/{start['approval_id']}/deny", json={})
+    assert r.status_code == 404
+    assert approve(client, signed_in, start, b64).status_code == 201
+
+
+def test_other_users_step_up_challenge_is_rejected(client, new_client, signed_in, enrol, b64):
+    client.post("/emergency-stop", json={})
+    owners_challenge = client.post("/emergency-stop/clear/options", json={}).json()
+    other = new_client()
+    guest = sign_in(other, enrol("guest"), b64)
+    r = other.post(
+        "/emergency-stop/clear",
+        json={
+            "challenge_id": owners_challenge["challenge_id"],
+            "credential": guest.assertion(b64[1](owners_challenge["publicKey"]["challenge"])),
+        },
+    )
+    assert r.status_code == 403
+    assert error(r) == "challenge_invalid"
+    assert client.get("/emergency-stop").json() == {"active": True}
