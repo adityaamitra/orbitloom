@@ -1,16 +1,17 @@
-"""Protocol stage 5 (Verify) seam.
+"""Protocol stage 5 (Verify).
 
-A real verifier checks the WebAuthn assertion: signature, challenge, origin, RP ID,
-credential ownership and the user-verification flag. It is implemented after the
-passkey spike (docs/decisions/). Claims accept only a VerifiedAssertion, and the
-store still compares its challenge, user and credential against the stored
-approval, so a verifier bug cannot widen what an approval covers.
+An AssertionVerifier checks a WebAuthn assertion: signature, challenge, origin, RP ID,
+credential ownership and the user-verification flag (lifeguard.approvals.webauthn
+implements it). Claims accept only a VerifiedAssertion, and ApprovalStore.claim still
+compares its challenge, user and credential against the stored approval, so a
+verifier bug cannot widen what an approval covers.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 __all__ = ["AssertionVerifier", "VerifiedAssertion"]
 
@@ -24,6 +25,12 @@ class VerifiedAssertion:
 
 
 class AssertionVerifier(Protocol):
-    def verify(self, assertion: bytes, *, expected_challenge: bytes) -> VerifiedAssertion:
+    def verify(
+        self,
+        credential: Mapping[str, Any] | str | bytes,
+        *,
+        expected_challenge: bytes,
+        user_id: str,
+    ) -> VerifiedAssertion:
         """Verify a WebAuthn assertion or raise. Never returns for an invalid assertion."""
         ...
