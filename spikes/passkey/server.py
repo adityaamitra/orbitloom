@@ -86,6 +86,11 @@ class State:
         return entry[0]
 
 
+def _val(x: Any) -> Any:
+    """webauthn 3.0.1 types some fields as enums but can return plain strings (e.g. fmt)."""
+    return getattr(x, "value", x)
+
+
 def record(request: Request, ceremony: str, body: dict[str, Any], result: dict[str, Any]) -> None:
     line = {
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -101,6 +106,13 @@ def record(request: Request, ceremony: str, body: dict[str, Any], result: dict[s
 
 def create_app(state: State) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(Exception)
+    async def json_errors(request: Request, exc: Exception) -> JSONResponse:
+        # Always answer in JSON so the page can show the real error.
+        return JSONResponse(
+            {"ok": False, "error": f"server error: {type(exc).__name__}: {exc}"}, status_code=500
+        )
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -165,22 +177,22 @@ def create_app(state: State) -> FastAPI:
             record(request, "register", body, result)
             return JSONResponse(result, status_code=400)
         cid = bytes_to_base64url(verified.credential_id)
-        state.credentials[cid] = StoredCredential(
-            public_key=verified.credential_public_key,
-            sign_count=verified.sign_count,
-            device_type=str(verified.credential_device_type.value),
-            backed_up=verified.credential_backed_up,
-        )
         result = {
             "ok": True,
             "credential_id": cid[:12] + "…",
             "user_verified": verified.user_verified,
-            "device_type": str(verified.credential_device_type.value),
+            "device_type": str(_val(verified.credential_device_type)),
             "backed_up": verified.credential_backed_up,
-            "fmt": str(verified.fmt.value),
+            "fmt": str(_val(verified.fmt)),
             "aaguid": verified.aaguid,
         }
-        record(request, "register", body, result)
+        record(request, "register", body, result)  # log before storing, so nothing is hidden
+        state.credentials[cid] = StoredCredential(
+            public_key=verified.credential_public_key,
+            sign_count=verified.sign_count,
+            device_type=result["device_type"],
+            backed_up=verified.credential_backed_up,
+        )
         return JSONResponse(result)
 
     @app.post("/login/options")
@@ -221,7 +233,7 @@ def create_app(state: State) -> FastAPI:
             "ok": True,
             "credential_id": cid[:12] + "…",
             "user_verified": verified.user_verified,
-            "device_type": str(verified.credential_device_type.value),
+            "device_type": str(_val(verified.credential_device_type)),
             "backed_up": verified.credential_backed_up,
             "sign_count": verified.new_sign_count,
         }
@@ -231,10 +243,35 @@ def create_app(state: State) -> FastAPI:
     return app
 
 
+def tailscale_name() -> str | None:
+    """This machine's MagicDNS name, or None if the tailscale CLI is unavailable."""
+    import shutil
+    import subprocess
+
+    exe = shutil.which("tailscale")
+    if exe is None:
+        return None
+    try:
+        out = subprocess.run(  # noqa: S603 (fixed argv, no shell, no user input)
+            [exe, "status", "--json"], capture_output=True, text=True, timeout=5, check=True
+        ).stdout
+        return json.loads(out)["Self"]["DNSName"].rstrip(".")
+    except subprocess.SubprocessError, OSError, ValueError, KeyError:
+        return None
+
+
 def main() -> None:
     rp_id = os.environ.get("SPIKE_RP_ID", "").strip().rstrip(".")
     if not rp_id or "/" in rp_id or ":" in rp_id:
         sys.exit("Set SPIKE_RP_ID to your tailnet host name, e.g. orbit-mac.tailXXXX.ts.net")
+    current = tailscale_name()
+    if current is None:
+        print("warning: could not read the Tailscale name; not checking SPIKE_RP_ID", flush=True)
+    elif current != rp_id:
+        sys.exit(
+            f"SPIKE_RP_ID={rp_id} but this Mac's Tailscale name is {current}. "
+            "They must match or Safari rejects the passkey."
+        )
     state = State(rp_id=rp_id, origin=f"https://{rp_id}")
     print(f"RP ID {rp_id}; open {state.origin} on the iPhone. Results -> {RESULTS}", flush=True)
     uvicorn.run(create_app(state), host="127.0.0.1", port=8000, proxy_headers=False)

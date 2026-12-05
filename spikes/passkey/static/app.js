@@ -26,9 +26,26 @@ async function post(path, body) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body ?? {}),
   });
-  const data = await res.json();
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw Object.assign(new Error(`non-JSON response from ${path}`), {
+      data: { status: res.status, contentType: res.headers.get("content-type"), body: text.slice(0, 300) },
+    });
+  }
   if (!res.ok) throw Object.assign(new Error(data.error || data.detail || res.statusText), { data });
   return data;
+}
+
+async function step(name, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    err.step = name;
+    throw err;
+  }
 }
 
 function creationOptions(json) {
@@ -73,23 +90,30 @@ async function run(label, fn) {
   try {
     log(`${label}: result`, await fn());
   } catch (err) {
-    log(`${label}: FAILED`, err.data || `${err.name}: ${err.message}`);
+    log(`${label}: FAILED at "${err.step || "unknown step"}"`, {
+      error: `${err.name}: ${err.message}`,
+      ...(err.data ? { details: err.data } : {}),
+    });
   }
 }
 
 document.getElementById("register").addEventListener("click", () =>
   run("Register", async () => {
-    const options = await post("/register/options");
-    const cred = await navigator.credentials.create({ publicKey: creationOptions(options) });
-    return post("/register/verify", { credential: credentialToJSON(cred), standalone });
+    const options = await step("1 fetch options", () => post("/register/options"));
+    const publicKey = await step("2 decode options", () => creationOptions(options));
+    const cred = await step("3 passkey prompt", () => navigator.credentials.create({ publicKey }));
+    const credential = await step("4 encode credential", () => credentialToJSON(cred));
+    return step("5 server verify", () => post("/register/verify", { credential, standalone }));
   }),
 );
 
 document.getElementById("login").addEventListener("click", () =>
   run("Sign in", async () => {
-    const options = await post("/login/options");
-    const cred = await navigator.credentials.get({ publicKey: requestOptions(options) });
-    return post("/login/verify", { credential: credentialToJSON(cred), standalone });
+    const options = await step("1 fetch options", () => post("/login/options"));
+    const publicKey = await step("2 decode options", () => requestOptions(options));
+    const cred = await step("3 passkey prompt", () => navigator.credentials.get({ publicKey }));
+    const credential = await step("4 encode credential", () => credentialToJSON(cred));
+    return step("5 server verify", () => post("/login/verify", { credential, standalone }));
   }),
 );
 
