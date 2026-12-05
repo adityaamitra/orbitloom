@@ -379,3 +379,31 @@ def test_other_users_step_up_challenge_is_rejected(client, new_client, signed_in
     assert r.status_code == 403
     assert error(r) == "challenge_invalid"
     assert client.get("/emergency-stop").json() == {"active": True}
+
+
+# --- inbox -------------------------------------------------------------------------------
+
+
+def test_inbox_requires_a_session(client):
+    assert client.get("/proposals?status=open").status_code == 401
+
+
+def test_inbox_lists_only_my_open_proposals(client, new_client, signed_in, enrol, b64):
+    mine = propose(client).json()["proposal_id"]
+    denied = propose(client).json()["proposal_id"]
+    client.post(f"/proposals/{denied}/deny", json={})
+    approved = propose(client).json()["proposal_id"]
+    approve(client, signed_in, challenge(client, approved).json(), b64)
+    other = new_client()
+    sign_in(other, enrol("guest"), b64)
+    propose(other)
+    r = client.get("/proposals?status=open")
+    assert r.status_code == 200
+    assert [p["proposal_id"] for p in r.json()["proposals"]] == [mine]
+
+
+@pytest.mark.parametrize("query", ["", "?status=all", "?status=denied", "?status=open&x=1"])
+def test_inbox_only_supports_open(client, signed_in, query):
+    r = client.get(f"/proposals{query}")
+    assert r.status_code == 422
+    assert error(r) == "invalid_request"
