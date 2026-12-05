@@ -119,10 +119,15 @@ def test_oversized_streamed_body_is_rejected(client, settings):
 # --- telemetry -----------------------------------------------------------------------
 
 
-def test_fastapi_telemetry_is_disabled(app, monkeypatch):
-    monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
-    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "https://collector.invalid")
-    assert app._native_telemetry.enabled() is False  # private API: pin our config
+def test_fastapi_telemetry_is_disabled(app):
+    # FastAPI's enabled() only turns True once a real OpenTelemetry provider exists,
+    # so check the configuration itself: every signal off, nothing auto-configured,
+    # and every request excluded. (Private attribute: pins our TELEMETRY_OFF.)
+    config = app._native_telemetry.config
+    for key in ("tracing", "metrics", "logs", "operation_spans", "auto_configure"):
+        assert config[key] is False, key
+    for scope_type in ("http", "websocket"):
+        assert config["exclude"]({"type": scope_type, "path": "/healthz"}) is True
 
 
 # --- settings and rate limiting -----------------------------------------------------
