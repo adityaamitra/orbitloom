@@ -60,3 +60,59 @@ def raw_client(app) -> TestClient:
 @pytest.fixture
 def authenticator_factory():
     return partial(SoftAuthenticator, RP_ID)
+
+
+@pytest.fixture
+def credentials(app, settings, clock):
+    from lifeguard.approvals.credentials import CredentialStore
+
+    return CredentialStore(settings.db_path, clock=clock)
+
+
+@pytest.fixture
+def enrol(client, credentials, authenticator_factory):
+    """Enrol a new passkey for user_id through the API; returns the authenticator."""
+
+    def _enrol(user_id: str = "owner", label: str = "iPhone"):
+        code = credentials.issue_enrollment_code(user_id)
+        start = client.post("/auth/enroll/options", json={"user_id": user_id, "code": code})
+        assert start.status_code == 200, start.text
+        authenticator = authenticator_factory()
+        done = client.post(
+            "/auth/enroll/verify",
+            json={
+                "challenge_id": start.json()["challenge_id"],
+                "credential": authenticator.register(start.json()["publicKey"]),
+                "label": label,
+            },
+        )
+        assert done.status_code == 201, done.text
+        return authenticator
+
+    return _enrol
+
+
+@pytest.fixture
+def login(client, b64):
+    """Sign in with an authenticator through the API; returns the response."""
+
+    def _login(authenticator, **assertion_kwargs):
+        start = client.post("/auth/login/options", json={})
+        assert start.status_code == 200, start.text
+        challenge = b64[1](start.json()["publicKey"]["challenge"])
+        return client.post(
+            "/auth/login/verify",
+            json={
+                "challenge_id": start.json()["challenge_id"],
+                "credential": authenticator.assertion(challenge, **assertion_kwargs),
+            },
+        )
+
+    return _login
+
+
+@pytest.fixture
+def b64():
+    from lifeguard.testing import b64u, unb64u
+
+    return b64u, unb64u
