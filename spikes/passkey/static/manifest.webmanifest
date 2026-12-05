@@ -1,0 +1,9 @@
+{
+  "name": "Orbitloom Passkey Spike",
+  "short_name": "Passkey Spike",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#13213a",
+  "theme_color": "#13213a"
+}

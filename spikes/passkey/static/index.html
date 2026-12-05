@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Passkey Spike" />
+    <meta name="theme-color" content="#13213a" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="stylesheet" href="/style.css" />
+    <title>Passkey Spike</title>
+  </head>
+  <body>
+    <main>
+      <h1>Passkey spike</h1>
+      <p class="muted">Fake user only. Nothing here touches real data.</p>
+      <p>Mode: <strong id="mode">…</strong></p>
+      <button id="register" type="button">Register passkey</button>
+      <button id="login" type="button">Sign in with passkey</button>
+      <button id="clear" type="button" class="secondary">Clear log</button>
+      <pre id="log" aria-live="polite"></pre>
+    </main>
+    <script src="/app.js"></script>
+  </body>
+</html>
