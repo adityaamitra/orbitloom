@@ -21,12 +21,15 @@ class Settings:
     max_body_bytes: int = 64 * 1024
     enroll_rate: tuple[int, timedelta] = (5, timedelta(minutes=10))
     login_rate: tuple[int, timedelta] = (20, timedelta(minutes=1))
+    web_dir: Path | None = None  # static web build (apps/web/out); None = API only
     relying_party: RelyingParty = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         # RelyingParty validates the host name (lowercase, no scheme/port/path, has a dot).
         object.__setattr__(self, "relying_party", RelyingParty(id=self.rp_id, name=self.rp_name))
         object.__setattr__(self, "db_path", Path(self.db_path))
+        if self.web_dir is not None:
+            object.__setattr__(self, "web_dir", Path(self.web_dir))
         if not self.target:
             object.__setattr__(self, "target", self.rp_id)
         if self.max_body_bytes <= 0:
@@ -44,4 +47,9 @@ class Settings:
             raise ValueError("ORBITLOOM_RP_ID is required (the Tailscale HTTPS host name)")
         if not db:
             raise ValueError("ORBITLOOM_DB is required (path to the SQLite database)")
-        return cls(rp_id=rp_id, db_path=Path(db).expanduser())
+        web = os.environ.get("ORBITLOOM_WEB_DIR", "").strip()
+        return cls(
+            rp_id=rp_id,
+            db_path=Path(db).expanduser(),
+            web_dir=Path(web).expanduser() if web else None,
+        )
