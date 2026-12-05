@@ -204,3 +204,9 @@ def test_execution_lookup_reports_owner_and_action(proposals, approvals, binding
     assert view.proposal_id == p.id
     assert view.state == "authorized"
     assert approvals.execution("nope") is None
+
+
+def test_cannot_challenge_another_users_proposal(proposals, approvals, binding):
+    p = proposals.create(binding, user_id=USER, risk="high")
+    with pytest.raises(IssueRejected, match=IssueRejection.PROPOSAL_MISMATCH.value):
+        approvals.issue_challenge(binding, user_id="user-2", device_id=CRED, proposal_id=p.id)
