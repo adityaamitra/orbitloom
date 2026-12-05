@@ -8,6 +8,10 @@ dependencies = [
     "webauthn>=3.0.1,<4",
 ]
 
+[project.optional-dependencies]
+# Software authenticator for tests and the public demo (lifeguard.testing).
+testing = ["cbor2>=6.3.0", "cryptography>=51.0.1"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"

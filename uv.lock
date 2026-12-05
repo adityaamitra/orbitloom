@@ -418,11 +418,20 @@ dependencies = [
     { name = "webauthn" },
 ]
 
+[package.optional-dependencies]
+testing = [
+    { name = "cbor2" },
+    { name = "cryptography" },
+]
+
 [package.metadata]
 requires-dist = [
+    { name = "cbor2", marker = "extra == 'testing'", specifier = ">=6.3.0" },
+    { name = "cryptography", marker = "extra == 'testing'", specifier = ">=51.0.1" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "webauthn", specifier = ">=3.0.1,<4" },
 ]
+provides-extras = ["testing"]
 
 [[package]]
 name = "nodeenv"
