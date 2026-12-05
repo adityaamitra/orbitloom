@@ -1,0 +1,7 @@
+:root { color-scheme: dark; }
+body { margin: 0; background: #13213a; color: #e6edf5; font: 16px/1.4 system-ui, -apple-system, sans-serif; }
+main { max-width: 480px; margin: 0 auto; padding: calc(16px + env(safe-area-inset-top)) 16px 32px; }
+.muted { color: #9aa8bb; }
+button { display: block; width: 100%; margin: 10px 0; padding: 14px; border: 0; border-radius: 8px; background: #0e8080; color: #fff; font-size: 17px; }
+button.secondary { background: #253348; }
+pre { white-space: pre-wrap; word-break: break-word; background: #0c1626; padding: 12px; border-radius: 8px; font-size: 13px; min-height: 120px; }
