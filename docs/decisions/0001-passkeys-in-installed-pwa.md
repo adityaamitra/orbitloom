@@ -1,6 +1,6 @@
 # 0001: Passkeys in the installed iPhone Home Screen app
 
-- **Status**: accepted (one open follow-up, see below)
+- **Status**: accepted
 - **Date**: 2026-12-05
 - **Spike**: `spikes/passkey/` (commits `53e4625`, `243825d`)
 
@@ -23,10 +23,11 @@
 | 2 | Safari tab | Sign in (5 times) | ✅ ok, `user_verified: true` each time | log |
 | 3 | Add to Home Screen | Page reports standalone mode | ✅ | page |
 | 4 | **Installed app** | **Sign in with the passkey made in Safari** | ✅ **ok, `user_verified: true`** | log |
-| 5 | Installed app | Register a passkey | ❌ `NotAllowedError` at `navigator.credentials.create` | page |
+| 5 | Installed app | Register a passkey while one already exists (on `excludeCredentials`) | ❌ `NotAllowedError` at `navigator.credentials.create` | page |
 | 6 | Safari tab | Sign in with an app-made passkey | — skipped (step 5 made none) | — |
 | 7 | Installed app | Cancel Face ID, then retry | not reported | — |
 | 8 | Safari on the Mac | Sign in | iPhone's passkey **was offered** (iCloud Keychain sync); sign-in not completed | user |
+| 9 | **Installed app**, fresh server (empty exclude list) | **Register** | ✅ **ok, `user_verified: true`, `multi_device`, `backed_up: true`** | log |
 
 - Face ID appeared on every ceremony.
 - `sign_count` was `0` on every assertion.
@@ -34,7 +35,7 @@
 ## Decision
 
 1. **The installed Home Screen app is a viable approval surface.** Assertions (`navigator.credentials.get`) work there with Face ID and `user_verified: true`. Approvals only need assertions, so blueprint §05 stands as designed.
-2. **Enrol passkeys in a Safari tab for now.** Registering from inside the installed app failed (step 5). The cause is unconfirmed (see follow-up), so enrolment goes through Safari until it's settled.
+2. **Passkeys can be enrolled from the installed app or a Safari tab.** Registration works in the installed app (step 9). Step 5 failed only because a passkey for that user already existed: iOS reports the `excludeCredentials` duplicate check as `NotAllowedError` in the installed app, versus `InvalidStateError` in a Safari tab. `NotAllowedError` also means "user cancelled", so the UI must not tell the user they cancelled when enrolment fails; it should say a passkey may already exist and offer sign-in.
 3. **Require user verification on every approval and fail closed without it.** Matches `ApprovalStore.claim`, which already rejects `user_verified is not True`.
 4. **Treat passkeys as synced, not device-bound.** iCloud Keychain passkeys report `multi_device` / `backed_up: true`, and the Mac was offered the iPhone's passkey. This confirms the blueprint invariant that a credential is not proof of a specific phone. The store's `device_id` means "this credential", not "this iPhone". If approvals must be restricted to the phone, that needs another signal; it isn't something passkeys provide.
 5. **Don't use the signature counter for clone detection.** It stays `0`. The real verifier must accept a counter of `0` and must not treat it as a replay signal; replay protection comes from the single-use, server-issued challenge.
@@ -42,7 +43,7 @@
 
 ## Follow-up
 
-- **Why did registration in the installed app fail?** At the time, the server's `excludeCredentials` listed the passkey from step 1, so the failure may be iOS's duplicate check (`InvalidStateError` in a Safari tab, possibly reported as `NotAllowedError` in standalone mode) rather than a standalone-mode restriction. Retest: restart the spike server (empty exclude list) and register from the installed app first. Not blocking: decision 2 covers it.
+- Resolved: the step 5 failure was the duplicate check, confirmed by step 9 (fresh server, registration from the installed app succeeded).
 - Step 7 (cancel and retry in the installed app) and a completed Mac sign-in were not observed. Neither affects the decisions above; the Mac case matters only for decision 4's follow-on question of restricting approvals to the phone.
 
 ## Consequences
