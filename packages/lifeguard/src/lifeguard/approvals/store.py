@@ -37,6 +37,8 @@ __all__ = [
     "Execution",
     "ExecutionState",
     "IssueRejected",
+    "ApprovalOwner",
+    "ExecutionView",
     "IssueRejection",
     "PendingApproval",
 ]
@@ -59,8 +61,13 @@ CREATE TABLE IF NOT EXISTS approvals (
     expires_at_ms     INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
     status            TEXT NOT NULL CHECK (status IN ('pending', 'consumed', 'denied')),
     decided_at_ms     INTEGER,
+    proposal_id       TEXT,
     CHECK ((status = 'pending') = (decided_at_ms IS NULL))
 ) STRICT;
+
+-- A proposal executes at most once, whatever the application logic does.
+CREATE UNIQUE INDEX IF NOT EXISTS one_consumed_approval_per_proposal
+    ON approvals (proposal_id) WHERE status = 'consumed' AND proposal_id IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS executions (
     id            TEXT PRIMARY KEY,
@@ -94,12 +101,15 @@ class ClaimRejection(StrEnum):
     FINGERPRINT_MISMATCH = "fingerprint_mismatch"
     POLICY_CHANGED = "policy_changed"
     POLICY_DENIED = "policy_denied"
+    PROPOSAL_ALREADY_APPROVED = "proposal_already_approved"
 
 
 class IssueRejection(StrEnum):
     EMERGENCY_STOP = "emergency_stop"
     POLICY_VERSION_MISMATCH = "policy_version_mismatch"
     POLICY_DENIED = "policy_denied"
+    PROPOSAL_MISMATCH = "proposal_mismatch"
+    ALREADY_APPROVED = "already_approved"
 
 
 class ClaimRejected(Exception):
@@ -146,6 +156,24 @@ class PendingApproval:
     user_id: str
     device_id: str
     expires_at: datetime
+    proposal_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ApprovalOwner:
+    user_id: str
+    proposal_id: str | None
+
+
+@dataclass(frozen=True)
+class ExecutionView:
+    id: str
+    approval_id: str
+    proposal_id: str | None
+    user_id: str
+    action_id: str
+    state: str
+    created_at: datetime
 
 
 _utcnow = _db.utcnow
@@ -209,7 +237,11 @@ class ApprovalStore:
         user_id: str,
         device_id: str,
         ttl: timedelta = DEFAULT_TTL,
+        proposal_id: str | None = None,
     ) -> Challenge:
+        """Issue a challenge. With proposal_id, the binding must match that stored proposal;
+        any older pending approval for it is superseded (denied), and a proposal that was
+        already approved cannot be challenged again."""
         if not (timedelta(0) < ttl <= MAX_TTL):
             raise ValueError(f"ttl must be in (0, {MAX_TTL}]")
         if not user_id or not device_id:
@@ -229,12 +261,14 @@ class ApprovalStore:
                 raise IssueRejected(IssueRejection.EMERGENCY_STOP)
             if self._policy.decide(binding.action_id, emergency_stop=stop) is Decision.DENY:
                 raise IssueRejected(IssueRejection.POLICY_DENIED)
+            if proposal_id is not None:
+                self._supersede_for_proposal(conn, proposal_id, binding, user_id, now_ms)
             conn.execute(
                 """
                 INSERT INTO approvals (id, fingerprint, canonical_payload, action_id,
                     policy_version, user_id, device_id, challenge, created_at_ms,
-                    expires_at_ms, status)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                    expires_at_ms, status, proposal_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
                 """,
                 (
                     approval_id,
@@ -247,9 +281,68 @@ class ApprovalStore:
                     challenge,
                     now_ms,
                     expires_ms,
+                    proposal_id,
                 ),
             )
         return Challenge(approval_id=approval_id, challenge=challenge, expires_at=now + ttl)
+
+    @staticmethod
+    def _supersede_for_proposal(
+        conn: sqlite3.Connection, proposal_id: str, binding: Binding, user_id: str, now_ms: int
+    ) -> None:
+        row = conn.execute(
+            "SELECT fingerprint, user_id FROM proposals WHERE id = ?", (proposal_id,)
+        ).fetchone()
+        if (
+            row is None
+            or row[1] != user_id
+            or not hmac.compare_digest(row[0], binding.fingerprint())
+        ):
+            raise IssueRejected(IssueRejection.PROPOSAL_MISMATCH)
+        consumed = conn.execute(
+            "SELECT 1 FROM approvals WHERE proposal_id = ? AND status = 'consumed'",
+            (proposal_id,),
+        ).fetchone()
+        if consumed is not None:
+            raise IssueRejected(IssueRejection.ALREADY_APPROVED)
+        conn.execute(
+            "UPDATE approvals SET status = 'denied', decided_at_ms = ? "
+            "WHERE proposal_id = ? AND status = 'pending'",
+            (now_ms, proposal_id),
+        )
+
+    def owner(self, approval_id: str) -> ApprovalOwner | None:
+        """Who an approval belongs to, whatever its state. Check this before revealing
+        anything about an approval to a caller."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT user_id, proposal_id FROM approvals WHERE id = ?", (approval_id,)
+            ).fetchone()
+        return None if row is None else ApprovalOwner(user_id=row[0], proposal_id=row[1])
+
+    def execution(self, execution_id: str) -> ExecutionView | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT e.id, e.approval_id, a.proposal_id, a.user_id, a.action_id, e.state,
+                       e.created_at_ms
+                FROM executions e JOIN approvals a ON a.id = e.approval_id
+                WHERE e.id = ?
+                """,
+                (execution_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        eid, approval_id, proposal_id, user_id, action_id, state, created = row
+        return ExecutionView(
+            id=eid,
+            approval_id=approval_id,
+            proposal_id=proposal_id,
+            user_id=user_id,
+            action_id=action_id,
+            state=state,
+            created_at=_db.from_ms(created),
+        )
 
     def pending(self, approval_id: str) -> PendingApproval:
         """Look up a claimable approval so its challenge can be verified.
@@ -259,13 +352,13 @@ class ApprovalStore:
         """
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT challenge, user_id, device_id, expires_at_ms, status "
+                "SELECT challenge, user_id, device_id, expires_at_ms, status, proposal_id "
                 "FROM approvals WHERE id = ?",
                 (approval_id,),
             ).fetchone()
         if row is None:
             raise ClaimRejected(ClaimRejection.NOT_FOUND)
-        challenge, user_id, device_id, expires_at_ms, status = row
+        challenge, user_id, device_id, expires_at_ms, status, proposal_id = row
         if status == "denied":
             raise ClaimRejected(ClaimRejection.DENIED)
         if status != "pending":
@@ -278,6 +371,7 @@ class ApprovalStore:
             user_id=user_id,
             device_id=device_id,
             expires_at=_db.from_ms(expires_at_ms),
+            proposal_id=proposal_id,
         )
 
     def deny(self, approval_id: str) -> None:
@@ -338,11 +432,14 @@ class ApprovalStore:
             if self._policy.decide(action_id, emergency_stop=stop) is Decision.DENY:
                 raise ClaimRejected(ClaimRejection.POLICY_DENIED)
 
-            consumed = conn.execute(
-                "UPDATE approvals SET status = 'consumed', decided_at_ms = ? "
-                "WHERE id = ? AND status = 'pending'",
-                (now_ms, approval_id),
-            )
+            try:
+                consumed = conn.execute(
+                    "UPDATE approvals SET status = 'consumed', decided_at_ms = ? "
+                    "WHERE id = ? AND status = 'pending'",
+                    (now_ms, approval_id),
+                )
+            except sqlite3.IntegrityError as exc:  # one_consumed_approval_per_proposal
+                raise ClaimRejected(ClaimRejection.PROPOSAL_ALREADY_APPROVED) from exc
             if consumed.rowcount != 1:
                 raise ClaimRejected(ClaimRejection.ALREADY_CONSUMED)
 

@@ -30,6 +30,7 @@ Keep this section current whenever a command is added or changed.
 - Web (inside `apps/web/`): `npm run lint`, `npm run build` (static export to `apps/web/out/`), `npm run test`
 - Git hooks (once per clone): `uv run pre-commit install`; run all hooks with `uv run pre-commit run --all-files`
 - Secret scan of history: `gitleaks git --redact .`
+- Run the API (localhost only; `tailscale serve` adds HTTPS): `ORBITLOOM_RP_ID=<host>.ts.net ORBITLOOM_DB=PATH uv run uvicorn orbitloom_api.main:create_app --factory --host 127.0.0.1 --port 8000 --no-server-header`
 - Passkey enrolment code (on the Mac): `uv run python -m lifeguard --db PATH enroll-code --user USER`
 - List or revoke passkeys: `uv run python -m lifeguard --db PATH credentials [--all]` and `... revoke CREDENTIAL_ID`
 
