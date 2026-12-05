@@ -17,6 +17,8 @@ dev = [
     "ruff>=0.14",
     "pre-commit>=4",
     "httpx>=0.28",
+    "cbor2>=6.3.0",
+    "cryptography>=51.0.1",
 ]
 
 [tool.pytest.ini_options]
