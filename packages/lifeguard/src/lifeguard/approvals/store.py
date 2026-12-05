@@ -16,12 +16,13 @@ import hmac
 import secrets
 import sqlite3
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from enum import StrEnum
 from pathlib import Path
 
+from lifeguard.approvals import _db
 from lifeguard.approvals.binding import Binding
 from lifeguard.approvals.verification import VerifiedAssertion
 from lifeguard.policies import Decision, Policy
@@ -37,6 +38,7 @@ __all__ = [
     "ExecutionState",
     "IssueRejected",
     "IssueRejection",
+    "PendingApproval",
 ]
 
 DEFAULT_TTL = timedelta(minutes=5)
@@ -135,15 +137,19 @@ class Execution:
     canonical_payload: bytes  # what was approved; executors use this, not caller input
 
 
-def _utcnow() -> datetime:
-    return datetime.now(UTC)
+@dataclass(frozen=True)
+class PendingApproval:
+    """What a verifier needs to check an assertion. Not an authorization."""
+
+    approval_id: str
+    challenge: bytes
+    user_id: str
+    device_id: str
+    expires_at: datetime
 
 
-def _to_ms(moment: datetime) -> int:
-    if moment.tzinfo is None or moment.utcoffset() is None:
-        raise ValueError("clock must return timezone-aware datetimes")
-    delta = moment - datetime(1970, 1, 1, tzinfo=UTC)
-    return delta // timedelta(milliseconds=1)
+_utcnow = _db.utcnow
+_to_ms = _db.to_ms
 
 
 class ApprovalStore:
@@ -162,21 +168,13 @@ class ApprovalStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self._path, isolation_level=None, timeout=10.0)) as conn:
-            conn.execute("PRAGMA foreign_keys = ON")
-            conn.execute("PRAGMA busy_timeout = 10000")
+        with _db.connect(self._path) as conn:
             yield conn
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
+        with _db.transaction(self._path) as conn:
+            yield conn
 
     def _now_ms(self) -> int:
         return _to_ms(self._clock())
@@ -252,6 +250,35 @@ class ApprovalStore:
                 ),
             )
         return Challenge(approval_id=approval_id, challenge=challenge, expires_at=now + ttl)
+
+    def pending(self, approval_id: str) -> PendingApproval:
+        """Look up a claimable approval so its challenge can be verified.
+
+        Fails fast on approvals that cannot be claimed. claim() re-checks all of this
+        and more inside its own transaction, so a stale answer here grants nothing.
+        """
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT challenge, user_id, device_id, expires_at_ms, status "
+                "FROM approvals WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+        if row is None:
+            raise ClaimRejected(ClaimRejection.NOT_FOUND)
+        challenge, user_id, device_id, expires_at_ms, status = row
+        if status == "denied":
+            raise ClaimRejected(ClaimRejection.DENIED)
+        if status != "pending":
+            raise ClaimRejected(ClaimRejection.ALREADY_CONSUMED)
+        if self._now_ms() >= expires_at_ms:
+            raise ClaimRejected(ClaimRejection.EXPIRED)
+        return PendingApproval(
+            approval_id=approval_id,
+            challenge=challenge,
+            user_id=user_id,
+            device_id=device_id,
+            expires_at=_db.from_ms(expires_at_ms),
+        )
 
     def deny(self, approval_id: str) -> None:
         with self._transaction() as conn:
