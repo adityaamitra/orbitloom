@@ -219,3 +219,21 @@ def test_owner_lookup_ignores_status(proposals, approvals, binding):
     owner = approvals.owner(ch.approval_id)
     assert (owner.user_id, owner.proposal_id) == (USER, p.id)
     assert approvals.owner("nope") is None
+
+
+def test_list_open_is_scoped_and_skips_expired_and_denied(proposals, binding, clock):
+    old = proposals.create(binding, user_id=USER, risk="high")
+    clock.advance(minutes=29)
+    fresh = proposals.create(binding, user_id=USER, risk="high")
+    denied = proposals.create(binding, user_id=USER, risk="high")
+    proposals.deny(denied.id, user_id=USER)
+    proposals.create(binding, user_id="user-2", risk="high")
+    clock.advance(minutes=2)  # `old` is now expired
+    assert [p.id for p in proposals.list_open(user_id=USER)] == [fresh.id]
+    assert old.id not in [p.id for p in proposals.list_open(user_id=USER)]
+
+
+def test_list_open_is_bounded(proposals, binding):
+    for _ in range(5):
+        proposals.create(binding, user_id=USER, risk="high")
+    assert len(proposals.list_open(user_id=USER, limit=3)) == 3

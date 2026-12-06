@@ -24,6 +24,7 @@ dev = [
 [tool.pytest.ini_options]
 testpaths = ["packages/lifeguard/tests", "apps/api/tests"]
 addopts = ["--import-mode=importlib", "-ra", "--strict-markers", "--strict-config"]
+markers = ["webbuild: runs against a real apps/web build (set ORBITLOOM_TEST_WEB_DIR)"]
 
 [tool.ruff]
 line-length = 100

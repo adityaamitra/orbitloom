@@ -22,22 +22,34 @@ ASGIApp = Callable[[Scope, Receive, Send], Awaitable[None]]
 
 log = logging.getLogger("orbitloom_api.security")
 
-CSP = "; ".join(
-    [
-        "default-src 'self'",
-        "script-src 'self'",
-        "style-src 'self'",
-        "connect-src 'self'",
-        "img-src 'self'",
-        "font-src 'self'",
-        "manifest-src 'self'",
-        "object-src 'none'",
-        "frame-src 'none'",
-        "base-uri 'none'",
-        "frame-ancestors 'none'",
-        "form-action 'self'",
-    ]
+CSP_DIRECTIVES: tuple[tuple[str, str], ...] = (
+    ("default-src", "'self'"),
+    ("script-src", "'self'"),
+    ("style-src", "'self'"),
+    ("connect-src", "'self'"),
+    ("img-src", "'self'"),
+    ("font-src", "'self'"),
+    ("manifest-src", "'self'"),
+    ("object-src", "'none'"),
+    ("frame-src", "'none'"),
+    ("base-uri", "'none'"),
+    ("frame-ancestors", "'none'"),
+    ("form-action", "'self'"),
 )
+
+
+def build_csp(script_hashes: tuple[str, ...] = ()) -> str:
+    """The base CSP, optionally allowing specific inline scripts by hash. Never
+    'unsafe-inline' or 'unsafe-eval'."""
+    parts = []
+    for name, value in CSP_DIRECTIVES:
+        if name == "script-src" and script_hashes:
+            value = " ".join((value, *script_hashes))
+        parts.append(f"{name} {value}")
+    return "; ".join(parts)
+
+
+CSP = build_csp()
 
 SECURITY_HEADERS: list[tuple[bytes, bytes]] = [
     (b"content-security-policy", CSP.encode()),
@@ -51,6 +63,9 @@ SECURITY_HEADERS: list[tuple[bytes, bytes]] = [
     (b"cache-control", b"no-store"),
 ]
 _SECURITY_HEADER_NAMES = {name for name, _ in SECURITY_HEADERS}
+# A route may set these itself (the static web route sets a per-page CSP built with
+# build_csp, and long caching for hashed assets). Every other header is forced.
+_ROUTE_OVERRIDABLE = {b"content-security-policy", b"cache-control"}
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 REQUEST_HEADER = "x-orbitloom-request"
 
@@ -72,12 +87,17 @@ class SecurityMiddleware:
             nonlocal started
             if message["type"] == "http.response.start":
                 started = True
-                headers = [
-                    (k, v)
-                    for k, v in message.get("headers", [])
-                    if k.lower() not in _SECURITY_HEADER_NAMES and k.lower() != b"server"
-                ]
-                message["headers"] = headers + SECURITY_HEADERS
+                kept = []
+                route_set = set()
+                for k, v in message.get("headers", []):
+                    name = k.lower()
+                    if name in _ROUTE_OVERRIDABLE:
+                        route_set.add(name)
+                        kept.append((name, v))
+                    elif name not in _SECURITY_HEADER_NAMES and name != b"server":
+                        kept.append((k, v))
+                forced = [(k, v) for k, v in SECURITY_HEADERS if k not in route_set]
+                message["headers"] = kept + forced
             await send(message)
 
         async def reject(status: int, error: str) -> None:

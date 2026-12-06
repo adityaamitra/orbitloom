@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from lifeguard.approvals.binding import bind
@@ -125,6 +125,19 @@ def create_proposal(body: ProposeBody, session: Sess, svc: Svc) -> dict:
     )
     proposal = svc.proposals.create(binding, user_id=session.user_id, risk=action.spec.risk.value)
     return _review(svc, proposal)
+
+
+@router.get("/proposals")
+def list_proposals(request: Request, session: Sess, svc: Svc) -> dict:
+    """The approval inbox. Only `?status=open` is supported."""
+    params = request.query_params
+    if set(params.keys()) != {"status"} or params.getlist("status") != ["open"]:
+        raise ApiError(422, "invalid_request")
+    try:
+        proposals = svc.proposals.list_open(user_id=session.user_id)
+    except ProposalCorrupted as exc:
+        raise ApiError(409, "proposal_corrupted") from exc
+    return {"proposals": [_review(svc, p) for p in proposals]}
 
 
 @router.get("/proposals/{proposal_id}")

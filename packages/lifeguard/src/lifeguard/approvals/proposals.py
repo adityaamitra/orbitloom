@@ -52,6 +52,21 @@ CREATE INDEX IF NOT EXISTS proposals_by_user ON proposals (user_id, created_at_m
 """
 
 
+_LIST_OPEN = """
+SELECT p.id FROM proposals p
+WHERE p.user_id = ? AND p.status = 'open' AND p.expires_at_ms > ?
+ORDER BY p.created_at_ms DESC, p.id LIMIT ?
+"""
+_LIST_OPEN_EXCLUDING_APPROVED = """
+SELECT p.id FROM proposals p
+WHERE p.user_id = ? AND p.status = 'open' AND p.expires_at_ms > ?
+  AND NOT EXISTS (
+      SELECT 1 FROM approvals a WHERE a.proposal_id = p.id AND a.status = 'consumed'
+  )
+ORDER BY p.created_at_ms DESC, p.id LIMIT ?
+"""
+
+
 class ProposalUnavailableReason(StrEnum):
     NOT_FOUND = "not_found"  # also returned for other users' proposals
     EXPIRED = "expired"
@@ -163,6 +178,21 @@ class ProposalStore:
             expires_at=_db.from_ms(expires),
             status=status,
         )
+
+    def list_open(self, *, user_id: str, limit: int = 50) -> list[Proposal]:
+        """The user's proposals still awaiting a decision, newest first: not denied, not
+        expired, and (if approvals are stored in this database) not already approved."""
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be in [1, 200]")
+        now_ms = _db.to_ms(self._clock())
+        with _db.connect(self._path) as conn:
+            has_approvals = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'approvals'"
+            ).fetchone()
+            query = _LIST_OPEN_EXCLUDING_APPROVED if has_approvals else _LIST_OPEN
+            ids = [row[0] for row in conn.execute(query, (user_id, now_ms, limit))]
+        proposals = [self.get(pid, user_id=user_id) for pid in ids]
+        return [p for p in proposals if p is not None]
 
     def open_for_approval(self, proposal_id: str, *, user_id: str) -> Proposal:
         proposal = self.get(proposal_id, user_id=user_id)

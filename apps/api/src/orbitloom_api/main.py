@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from datetime import UTC, datetime
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 
 import lifeguard
 from lifeguard.approvals.credentials import CredentialStore
@@ -25,6 +25,7 @@ from orbitloom_api.security import SecurityMiddleware
 from orbitloom_api.services import Services
 from orbitloom_api.sessions import SessionStore
 from orbitloom_api.settings import Settings
+from orbitloom_api.webapp import WebBuild
 
 # FastAPI ships native OpenTelemetry. Turn every part off and exclude every request,
 # so nothing is instrumented or exported regardless of environment variables.
@@ -96,4 +97,21 @@ def create_app(
     def healthz() -> dict[str, str]:
         return {"status": "ok", "lifeguard": lifeguard.__version__}
 
+    # Must stay last: the catch-all route only sees paths no API route claimed.
+    if settings.web_dir is not None:
+        _mount_web_build(app, WebBuild.load(settings.web_dir))
     return app
+
+
+def _mount_web_build(app: FastAPI, build: WebBuild) -> None:
+    """Catch-all GET/HEAD route, registered last so API routes always win."""
+
+    @app.api_route("/{path:path}", methods=["GET", "HEAD"], include_in_schema=False)
+    def web(path: str) -> Response:
+        asset = build.lookup("/" + path)
+        if asset is None:
+            raise errors.ApiError(404, "not_found")
+        headers = {"cache-control": asset.cache_control}
+        if asset.csp is not None:
+            headers["content-security-policy"] = asset.csp
+        return Response(asset.body, media_type=asset.content_type, headers=headers)
